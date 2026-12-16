@@ -1,0 +1,191 @@
+name: ATAX FMRL pooled CI
+run-name: FMRL ${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request_id: { required: true, type: string }
+      mode: { required: false, default: direct, type: string }
+      runner_os: { required: false, default: ubuntu-latest, type: string }
+
+concurrency:
+  group: fmrl-pool-${{ github.repository }}
+  queue: max
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ${{ inputs.runner_os == 'macos-15' && 'macos-15' || (inputs.runner_os == 'macos-15-intel' && 'macos-15-intel' || (inputs.runner_os == 'macos-14' && 'macos-14' || 'ubuntu-latest')) }}
+    timeout-minutes: 60
+    env:
+      FMRL_RUN_CONFIG: ${{ secrets.FMRL_RUN_CONFIG }}
+    steps:
+      - name: Verify secret-bound private identity and exact commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e 'const c=JSON.parse(process.env.FMRL_RUN_CONFIG||"{}"); const fs=require("fs"); fs.appendFileSync(process.env.GITHUB_ENV, "TARGET_REPOSITORY="+(c.repository||"")+"\nTARGET_REF="+(c.ref||"")+"\nFMRL_EXECUTION_MODE="+(c.mode||"direct")+"\nTARGET_EVENT="+(c.event||"push")+"\nTARGET_WORKFLOW="+(c.workflow||"")+"\nFMRL_DIRECT_COMMAND_B64="+(c.command_b64||"")+"\n");'
+          source "$GITHUB_ENV" || true
+          [[ "$TARGET_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          [[ "$TARGET_REF" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$FMRL_EXECUTION_MODE" =~ ^(direct|workflow)$ ]]
+      - name: Clone exact private target at runtime
+        env:
+          FMRL_PRIVATE_REPO_TOKEN: ${{ secrets.FMRL_PRIVATE_REPO_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$FMRL_PRIVATE_REPO_TOKEN"
+          rm -rf target
+          askpass="$(mktemp)"
+          trap 'rm -f "$askpass" /tmp/fmrl-clone-private.log' EXIT
+          cat > "$askpass" <<'ASKPASS'
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) printf %s 'x-access-token' ;;
+            *Password*) printf %s "$FMRL_PRIVATE_REPO_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          ASKPASS
+          chmod 700 "$askpass"
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          if ! git -c credential.helper= clone --no-checkout "https://github.com/$TARGET_REPOSITORY.git" target >/tmp/fmrl-clone-private.log 2>&1; then
+            echo "FMRL private clone failed (details suppressed)" >&2
+            exit 1
+          fi
+          if ! git -C target -c credential.helper= fetch --no-tags origin "$TARGET_REF" >>/tmp/fmrl-clone-private.log 2>&1; then
+            echo "FMRL exact private SHA fetch failed (details suppressed)" >&2
+            exit 1
+          fi
+          if ! git -C target checkout --detach FETCH_HEAD >>/tmp/fmrl-clone-private.log 2>&1; then
+            echo "FMRL exact private SHA checkout failed (details suppressed)" >&2
+            exit 1
+          fi
+          test "$(git -C target rev-parse HEAD)" = "$TARGET_REF"
+          rm -f /tmp/fmrl-clone-private.log
+          echo "FMRL exact target revision verified without exposing its value"
+      - name: Execute portable CI gates
+        if: env.FMRL_EXECUTION_MODE == 'direct'
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUNNER_KIND="unknown"
+          set +e
+          (
+            set -euo pipefail
+            cd target
+            if [[ -n "${FMRL_DIRECT_COMMAND_B64:-}" ]]; then
+              cmd="$(node -e 'process.stdout.write(Buffer.from(process.env.FMRL_DIRECT_COMMAND_B64, "base64").toString("utf8"))')"
+              bash -eo pipefail -c "$cmd"
+            elif [[ -f package.json ]]; then
+              if [[ -f pnpm-lock.yaml ]]; then corepack enable; pnpm install --frozen-lockfile; PM=pnpm; elif [[ -f package-lock.json ]]; then npm ci --include=optional --no-audit --no-fund; PM=npm; else exit 2; fi
+              for gate in lint typecheck build test; do
+                if node -e "const s=require('./package.json').scripts||{}; process.exit(s[process.argv[1]]?0:1)" "$gate"; then
+                  "$PM" run "$gate"
+                fi
+              done
+            elif [[ -f Package.swift ]]; then
+              swift build && swift test
+            elif [[ "$(uname -s)" == "Darwin" && ( -d macos/tests || -f macos/install-macos-menubar.sh ) ]]; then
+              if [[ -f macos/tests/WorkspaceTests.swift ]]; then
+                swiftc -framework Foundation -framework AppKit -framework Security -framework WebKit -framework SwiftUI \
+                  $(find macos -maxdepth 1 -name "*.swift" ! -name "AtaxRemoteApp.swift" | sort) \
+                  macos/tests/WorkspaceTests.swift -o /tmp/fmrl-macos-tests && /tmp/fmrl-macos-tests
+              fi
+              if [[ -f macos/install-macos-menubar.sh ]]; then
+                bash macos/install-macos-menubar.sh --bundle-only /tmp/fmrl-macos-dist
+              fi
+            elif [[ -f Cargo.toml ]]; then
+              cargo test
+            elif [[ -f go.mod ]]; then
+              go test ./...
+            elif [[ -f pyproject.toml || -f pytest.ini ]]; then
+              pytest
+            elif [[ -f Makefile ]]; then
+              make test
+            else
+              exit 2
+            fi
+          ) >/tmp/fmrl-direct-raw.log 2>&1
+          status=$?
+          set -e
+          echo "FMRL direct suite: $([[ $status == 0 ]] && echo PASS || echo FAIL); exit=$status; os=$(uname -s)"
+          echo "FMRL coverage: polyglot direct gates (custom command, Node, Swift/macOS, Rust, Go, Python, Make); raw target output suppressed"
+          rm -f /tmp/fmrl-direct-raw.log /tmp/fmrl-macos-tests
+          rm -rf /tmp/fmrl-macos-dist
+          exit "$status"
+      - name: Execute requested target workflow
+        if: env.FMRL_EXECUTION_MODE == 'workflow'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TARGET_WORKFLOW"
+          test -f "target/.github/workflows/$TARGET_WORKFLOW"
+          cd target
+          if [[ "$(uname -s)" == "Darwin" ]]; then
+            set +e
+            python3 - ".github/workflows/$TARGET_WORKFLOW" >/tmp/fmrl-nested-raw.log 2>&1 <<'PYEOF'
+          import re, subprocess, sys
+          text = open(sys.argv[1], "r", encoding="utf-8").read().splitlines()
+          scripts = []
+          i = 0
+          while i < len(text):
+              m = re.match(r"^(\s*)run:\s*(.*)$", text[i])
+              if m:
+                  indent = len(m.group(1))
+                  rest = m.group(2).strip()
+                  if rest in ("|", "|-", "|+", ">", ">-", ">+"):
+                      block = []
+                      i += 1
+                      block_indent = None
+                      while i < len(text):
+                          line = text[i]
+                          if line.strip() == "":
+                              block.append("")
+                              i += 1
+                              continue
+                          cur_indent = len(line) - len(line.lstrip(" "))
+                          if cur_indent <= indent:
+                              break
+                          if block_indent is None:
+                              block_indent = cur_indent
+                          block.append(line[block_indent:] if len(line) >= block_indent else line.lstrip(" "))
+                          i += 1
+                      scripts.append("\n".join(block).strip())
+                      continue
+                  elif rest:
+                      scripts.append(rest)
+              i += 1
+          if not scripts:
+              sys.exit(2)
+          for idx, script in enumerate(scripts, 1):
+              res = subprocess.run(["/bin/bash", "-euo", "pipefail", "-c", script])
+              if res.returncode != 0:
+                  sys.exit(res.returncode)
+          PYEOF
+            nested_status=$?
+            set -e
+            echo "FMRL nested macOS native workflow: $([[ $nested_status == 0 ]] && echo PASS || echo FAIL); exit=$nested_status; raw target output suppressed"
+            rm -f /tmp/fmrl-nested-raw.log
+            exit "$nested_status"
+          fi
+          curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 20 --max-time 180 https://github.com/nektos/act/releases/download/v0.2.89/act_Linux_x86_64.tar.gz -o /tmp/act.tar.gz
+          echo "0191d6f1f3b716b5c55820032605d05fc3c1cdbf581ebeff655019e5dd1524c0  /tmp/act.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/act.tar.gz -C /tmp act
+          sudo install -m 0755 /tmp/act /usr/local/bin/act
+          set +e
+          act "$TARGET_EVENT" --bind --directory "$PWD" --platform "ubuntu-latest=catthehacker/ubuntu:act-latest" -W ".github/workflows/$TARGET_WORKFLOW" >/tmp/fmrl-nested-raw.log 2>&1
+          nested_status=$?
+          set -e
+          echo "FMRL nested execution diagnostic: raw target output suppressed"
+          rm -f /tmp/fmrl-nested-raw.log
+          exit "$nested_status"
+      - name: Remove private checkout
+        if: always()
+        run: |
+          set -euo pipefail
+          sudo rm -rf -- target
+          test ! -e target
